@@ -1,113 +1,120 @@
-name: Build PonWrt Default Config (nokia_xg-040g-md-ubi)
+name: Build Base PonWrt for Nokia XG-040G-MD (UBI)
 
 on:
   workflow_dispatch:
-
-env:
-  PONWRT_REPO: https://github.com/pbs05/ponwrt.git
-  TARGET_PROFILE: nokia_xg-040g-md-ubi
-  ARTIFACT_NAME: ponwrt-airoha-an7581-nokia_xg-040g-md-ubi
+    inputs:
+      cache_epoch:
+        description: '缓存版本号（更换配置或怀疑缓存异常时修改，如 v1、v2）'
+        required: false
+        default: 'v1'
+        type: string
 
 jobs:
-  build:
+  build-base:
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout Repository
+      - name: Checkout workflow repo
         uses: actions/checkout@v4
 
-      - name: Prepare Build Host Dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
+      - name: Install build dependencies and ccache
         run: |
-          sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
-          sudo apt update -y && sudo apt full-upgrade -y
-          sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
-            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
-            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
-            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
-            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
-            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
-            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd pahole
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib g++-multilib \
+            gettext genisoimage git gperf haveged help2man intltool libc6-dev-i386 libelf-dev \
+            libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev \
+            libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pyelftools python3-setuptools \
+            qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
+            vim wget xmlto xxd zlib1g-dev zstd
 
-      - name: Clone PonWrt Source and Update Feeds
+      - name: Clone PonWrt source
         run: |
-          REPO_ROOT="${GITHUB_WORKSPACE:-$(pwd)}"
-          OPENWRT_PATH="$REPO_ROOT/openwrt"
-          SCRIPTS_FEEDS="$OPENWRT_PATH/scripts/feeds"
+          git clone --depth 1 https://github.com/pbs05/ponwrt.git openwrt
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
 
-          rm -rf "$OPENWRT_PATH"
-          git clone --depth=1 "$PONWRT_REPO" "$OPENWRT_PATH"
-          echo "OPENWRT_PATH=$OPENWRT_PATH" >> "$GITHUB_ENV"
-
-          "$SCRIPTS_FEEDS" update -a
-          "$SCRIPTS_FEEDS" install -a
-
-      - name: Apply Upstream Default Config Without Altering Target Profiles
+      - name: Configure base single target (Nokia XG-040G-MD UBI)
+        id: config
         run: |
-          BASE_CONFIG="$OPENWRT_PATH/configs/an7581.config"
-          DOT_CONFIG="$OPENWRT_PATH/.config"
+          cd openwrt
+          cat <<'EOF' > .config
+          CONFIG_TARGET_airoha=y
+          CONFIG_TARGET_airoha_an7581=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y
+          CONFIG_TARGET_DEVICE_PACKAGES_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=""
 
-          test -f "$BASE_CONFIG" || { echo "Missing base config: $BASE_CONFIG"; exit 1; }
-          cp "$BASE_CONFIG" "$DOT_CONFIG"
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-opkg-zh-cn=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ipv6helper=y
+          CONFIG_PACKAGE_odhcp6c=y
+          CONFIG_PACKAGE_odhcpd-ipv6only=y
+          CONFIG_PACKAGE_kmod-tcp-bbr=y
 
-          make -C "$OPENWRT_PATH" defconfig
+          CONFIG_CCACHE=y
+          EOF
+          make defconfig
+          grep "CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_.*=y" .config
+          sha256sum .config | awk '{print $1}' > /tmp/config.sha256
+          echo "hash=$(cat /tmp/config.sha256)" >> "$GITHUB_OUTPUT"
 
-          echo "=== Verifying .config Target Settings ==="
-          grep -E "^CONFIG_TARGET_airoha|^CONFIG_TARGET_MULTI_PROFILE|^CONFIG_TARGET_PROFILE=" "$DOT_CONFIG" || true
+      - name: Cache dl packages
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: ponwrt-dl-${{ github.inputs.cache_epoch }}-${{ hashFiles('openwrt/feeds.conf.default') }}
+          restore-keys: |
+            ponwrt-dl-${{ github.inputs.cache_epoch }}-
+            ponwrt-dl-
 
-      - name: Download Sources and Compile Firmware for Target Device
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ponwrt-ccache-${{ github.inputs.cache_epoch }}-${{ steps.config.outputs.hash }}
+          restore-keys: |
+            ponwrt-ccache-${{ github.inputs.cache_epoch }}-
+            ponwrt-ccache-
+
+      - name: Cache build dirs (toolchain, staging_dir, build_dir)
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/toolchain
+            openwrt/staging_dir
+            openwrt/build_dir
+          key: ponwrt-build-${{ github.inputs.cache_epoch }}-${{ steps.config.outputs.hash }}
+          restore-keys: |
+            ponwrt-build-${{ github.inputs.cache_epoch }}-
+
+      - name: Download sources
         run: |
-          make -C "$OPENWRT_PATH" TARGET_DEVICES="$TARGET_PROFILE" download -j8
-          find "$OPENWRT_PATH/dl" -size -1024c -exec ls -l {} \; -exec rm -f {} \;
-          make -C "$OPENWRT_PATH" TARGET_DEVICES="$TARGET_PROFILE" -j$(nproc) || \
-            make -C "$OPENWRT_PATH" TARGET_DEVICES="$TARGET_PROFILE" -j1 V=s
+          cd openwrt
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} +
 
-      - name: Collect and Verify Firmware Artifacts
-        shell: bash
+      - name: Compile base firmware
         run: |
-          set -euo pipefail
-          shopt -s nullglob
+          cd openwrt
+          export PATH="/usr/lib/ccache:$PATH"
+          make -j$(nproc) || make -j1 V=s
+          ccache -s || true
 
-          REPO_ROOT="${GITHUB_WORKSPACE:-$(pwd)}"
-          ARTIFACT_DIR="$REPO_ROOT/firmware_output"
-          BIN_DIR="$OPENWRT_PATH/bin/targets/airoha/an7581"
+      - name: Collect firmware artifacts
+        run: |
+          mkdir -p artifacts
+          cp -r openwrt/bin/targets/airoha/an7581/* artifacts/
+          ls -lh artifacts/
 
-          rm -rf "$ARTIFACT_DIR"
-          mkdir -p "$ARTIFACT_DIR"
-
-          if [ ! -d "$BIN_DIR" ]; then
-            echo "Build output directory not found: $BIN_DIR"
-            exit 1
-          fi
-
-          ls -la "$BIN_DIR"
-
-          ARTIFACTS=("$BIN_DIR"/*"$TARGET_PROFILE"*)
-          if [ "${#ARTIFACTS[@]}" -eq 0 ]; then
-            echo "No firmware artifacts matching '*$TARGET_PROFILE*' found in $BIN_DIR"
-            exit 1
-          fi
-
-          for file in "${ARTIFACTS[@]}"; do
-            if [ ! -f "$file" ] || [ ! -s "$file" ]; then
-              echo "Invalid or empty firmware file: $file"
-              exit 1
-            fi
-            cp -v "$file" "$ARTIFACT_DIR/"
-          done
-
-          (
-            cd "$ARTIFACT_DIR"
-            sha256sum * > SHA256SUMS.txt
-          )
-
-          echo "=== Collected Artifacts ==="
-          ls -lh "$ARTIFACT_DIR"
-          cat "$ARTIFACT_DIR/SHA256SUMS.txt"
-
-      - name: Upload Artifacts
+      - name: Upload base firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: firmware_output
+          name: PonWrt-Base-XG-040G-MD-UBI
+          path: artifacts/*
+          retention-days: 7
