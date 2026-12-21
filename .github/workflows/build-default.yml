@@ -1,0 +1,64 @@
+name: Build PonWrt Default
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Clean Disk Space
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get -y autoremove --purge -qq || true
+          sudo apt-get clean -qq || true
+          df -h
+
+      - name: Update and Install Feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate Default Config
+        run: |
+          make defconfig
+          make -j$(nproc) target/linux/prepare V=s || true
+          for kdir in build_dir/target-*/linux-*/linux-*; do
+            if [ -d "$kdir" ] && [ -f "$kdir/.config" ]; then
+              yes "" | make -C "$kdir" olddefconfig || true
+            fi
+          done
+
+      - name: Download Sources
+        run: make -j$(nproc) download V=s
+
+      - name: Compile Firmware
+        run: |
+          set -o pipefail
+          make -j$(nproc) 2>&1 | tee /tmp/build.log || {
+            echo "=== Retry with -j1 V=s ==="
+            make -j1 V=s 2>&1 | tee -a /tmp/build.log
+            tail -n 80 /tmp/build.log
+            exit 2
+          }
+
+      - name: Collect Artifacts
+        run: |
+          mkdir -p artifacts
+          find bin/targets -type f \( -name "*.bin" -o -name "*.ubi" -o -name "*.itb" -o -name "*.img*" -o -name "*sha256*" \) -exec cp -v {} artifacts/ \;
+          ls -lh artifacts/
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-default-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: error
