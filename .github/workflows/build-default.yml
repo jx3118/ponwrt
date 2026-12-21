@@ -1,33 +1,24 @@
-      - name: Inspect .config & bin/targets
+      - name: Collect nokia_xg-040g-md-ubi sysupgrade.itb
         run: |
           set -euo pipefail
-          echo "=== Target & Device in .config ==="
-          grep -E "CONFIG_TARGET_(airoha|an7581|DEVICE_.*xg|DEVICE_.*nokia|PER_DEVICE_IMAGES|ROOTFS_)" .config || true
+          mkdir -p artifacts
+          find bin/targets/airoha/an7581 -maxdepth 2 -type f \
+            \( -name "*nokia_xg-040g-md-ubi*sysupgrade.itb" -o -name "*nokia_xg-040g-md-ubi*.ubi" -o -name "*sha256*" -o -name "*.manifest" \) \
+            -exec cp -v {} artifacts/ \;
 
-          echo "=== All files under bin/targets (excluding packages) ==="
-          find bin/targets -path "*/packages" -prune -o -type f -print | sort
-
-      - name: Pack any generated images & logs
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts/images
-          find bin/targets -path "*/packages" -prune -o -type f \
-            \( -iname "*.bin" -o -iname "*.ubi" -o -iname "*.itb" -o -iname "*.img*" -o -iname "*sha256*" -o -iname "*.manifest" \) \
-            -exec cp -v {} artifacts/images/ \; || true
-
-          ls -lh artifacts/images/ || true
-          if [ -z "$(ls -A artifacts/images/ 2>/dev/null)" ]; then
-            echo "NO FIRMWARE IMAGE GENERATED! Dumping target device symbols for check:"
-            grep -RhoE "CONFIG_TARGET_airoha_an7581_DEVICE_[A-Za-z0-9_-]+" target/linux/airoha/ configs/ 2>/dev/null | sort -u | head -n 50 || true
+          ls -lh artifacts/
+          test -f artifacts/ponwrt-airoha-an7581-nokia_xg-040g-md-ubi-squashfs-sysupgrade.itb || {
+            echo "Target .itb not found under bin/targets/airoha/an7581"
+            find bin/targets -maxdepth 4 -type f | sort
             exit 1
-          fi
+          }
 
-          tar --zstd -cf "release/ponwrt-nokia_xg-040g-md-ubi.tar.zst" -C artifacts images
+          (cd artifacts && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
-      - name: Upload artifact
+      - name: Upload ITВ Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ponwrt-nokia_xg-040g-md-ubi
-          path: release/ponwrt-nokia_xg-040g-md-ubi.tar.zst
+          name: ponwrt-nokia-xg-040g-md-ubi-itb
+          path: artifacts/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
