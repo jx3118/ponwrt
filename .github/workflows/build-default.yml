@@ -1,14 +1,217 @@
-name: Build PonWrt Default
+name: Build PonWrt Nokia XG-040G-MD UBI
 
 on:
   workflow_dispatch:
+    inputs:
+      create_release:
+        description: "同时创建 GitHub Release"
+        required: true
+        default: false
+        type: boolean
+      tag:
+        description: "Release tag (仅 create_release=true 时使用)"
+        required: false
+        default: "nokia-xg-040g-md-ubi-latest"
+        type: string
+      prerelease:
+        description: "标记为 prerelease"
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
+concurrency:
+  group: ponwrt-nokia-xg-040g-md-ubi-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: Build nokia_xg-040g-md-ubi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
     steps:
-      - name: Checkout Fork
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: ponwrt-dl-airoha-an7581-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
+          restore-keys: |
+            ponwrt-dl-airoha-an7581-
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load repository signing key (optional)
+        env:
+          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
+        run: |
+          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
+            umask 077
+            printf '%s\n' "$PONWRT_APK_PRIVATE_KEY" > private-key.pem
+            openssl ec -in private-key.pem -pubout -out public-key.pem
+          else
+            echo "No PONWRT_APK_PRIVATE_KEY secret set; skipping signing key."
+          fi
+
+      - name: Configure nokia_xg-040g-md-ubi only
+        run: |
+          set -euo pipefail
+          TARGET_DEV="nokia_xg-040g-md-ubi"
+
+          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' > .config.ci
+          ./scripts/kconfig.pl + + \
+            configs/an7581.config \
+            configs/release.config .config.ci > .config
+
+          # 探测仓库内真实存在的 DEVICE_* 符号，避免拼错导致回退全量
+          SYM=$(grep -RhoE "CONFIG_TARGET_airoha_an7581_DEVICE_[a-zA-Z0-9_-]*${TARGET_DEV}[a-zA-Z0-9_-]*" target/linux/airoha/ configs/ 2>/dev/null | head -n 1 || true)
+          if [ -z "$SYM" ]; then
+            SYM="CONFIG_TARGET_airoha_an7581_DEVICE_${TARGET_DEV}"
+          fi
+          echo "Resolved symbol: ${SYM}"
+
+          # 关闭已启用的其他 an7581 设备，仅保留目标机型
+          sed -i -E 's/^(CONFIG_TARGET_airoha_an7581_DEVICE_[^=]+)=y/# \1 is not set/' .config
+          echo "${SYM}=y" >> .config
+
+          # 若存在按设备过滤镜像的开关则启用（视上游 Kconfig 存在性）
+          if grep -q "CONFIG_TARGET_PER_DEVICE_IMAGES" .config 2>/dev/null; then
+            sed -i -E 's/^#? ?CONFIG_TARGET_PER_DEVICE_IMAGES.*/CONFIG_TARGET_PER_DEVICE_IMAGES=y/' .config
+          fi
+
+          make defconfig
+
+          echo "=== Verify locked target & single device ==="
+          grep -E "^CONFIG_TARGET_(airoha|airoha_an7581|mediatek)=" .config || true
+          grep -E "^CONFIG_TARGET_airoha_an7581_DEVICE_.*=y" .config || true
+          SELECTED_COUNT=$(grep -cE "^CONFIG_TARGET_airoha_an7581_DEVICE_.*=y" .config || true)
+          echo "Selected device count: ${SELECTED_COUNT}"
+          test "$SELECTED_COUNT" -eq 1
+
+      - name: Prepare kernel non-interactively
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" target/linux/prepare V=s
+          for kdir in build_dir/target-*/linux-airoha_an7581/linux-*; do
+            if [ -d "$kdir" ] && [ -f "$kdir/.config" ]; then
+              echo "Syncing kernel config: $kdir"
+              yes "" | make -C "$kdir" ARCH=arm64 olddefconfig || true
+              break
+            fi
+          done
+
+      - name: Cache compiler output
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ponwrt-ccache-nokia-xg-040g-md-ubi-${{ github.sha }}
+          restore-keys: |
+            ponwrt-ccache-nokia-xg-040g-md-ubi-
+
+      - name: Download sources
+        run: make download -j"$(nproc)"
+
+      - name: Build nokia_xg-040g-md-ubi
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee /tmp/build.log || {
+            make -j1 V=s 2>&1 | tee -a /tmp/build.log
+            exit 2
+          }
+
+      - name: Pack nokia_xg-040g-md-ubi artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release/nokia_xg-040g-md-ubi
+          SRC_DIR="bin/targets/airoha/an7581"
+          ls -la "$SRC_DIR"
+
+          # 优先挑出该机型相关镜像与校验文件；若文件名未带机型串则兜底打包全部
+          MATCHED=$(find "$SRC_DIR" -maxdepth 1 -type f \( -iname "*xg-040g*" -o -iname "*nokia*" -o -name "*sha256*" \) | wc -l)
+          if [ "$MATCHED" -gt 0 ]; then
+            find "$SRC_DIR" -maxdepth 1 -type f \( -iname "*xg-040g*" -o -iname "*nokia*" -o -name "*sha256*" \) -exec cp -v {} release/nokia_xg-040g-md-ubi/ \;
+          else
+            cp -rv "$SRC_DIR"/* release/nokia_xg-040g-md-ubi/
+          fi
+
+          tar --zstd -cf "release/ponwrt-nokia_xg-040g-md-ubi.tar.zst" \
+            -C release nokia_xg-040g-md-ubi
+          ls -lh release/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-nokia_xg-040g-md-ubi
+          path: release/ponwrt-nokia_xg-040g-md-ubi.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Create release
+    needs: build
+    if: inputs.create_release == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download firmware archive
+        uses: actions/download-artifact@v4
+        with:
+          name: ponwrt-nokia_xg-040g-md-ubi
+          path: release
+
+      - name: Create checksums
+        working-directory: release
+        run: sha256sum *.tar.zst > sha256sums
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          args=(
+            "$RELEASE_TAG"
+            release/*.tar.zst
+            release/sha256sums
+            --repo "$GITHUB_REPOSITORY"
+            --target "$GITHUB_SHA"
+            --title "PonWrt $RELEASE_TAG"
+            --generate-notes
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
