@@ -1,0 +1,110 @@
+name: Build PonWrt Nokia XG-040G-MD UBI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ponwrt-nokia-xg-040g-md-ubi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build nokia_xg-040g-md-ubi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: ponwrt-dl-airoha-an7581-${{ hashFiles('feeds.conf.default', 'configs/*.config') }}
+          restore-keys: |
+            ponwrt-dl-airoha-an7581-
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure nokia_xg-040g-md-ubi
+        run: |
+          set -euo pipefail
+          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' > .config.ci
+          ./scripts/kconfig.pl + + \
+            configs/an7581.config \
+            configs/release.config .config.ci > .config
+          make defconfig
+
+      - name: Cache compiler output
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ponwrt-ccache-nokia-xg-040g-md-ubi-${{ github.sha }}
+          restore-keys: |
+            ponwrt-ccache-nokia-xg-040g-md-ubi-
+
+      - name: Download sources
+        run: make download -j"$(nproc)"
+
+      - name: Build nokia_xg-040g-md-ubi
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee /tmp/build.log || {
+            make -j1 V=s 2>&1 | tee -a /tmp/build.log
+            exit 2
+          }
+
+      - name: Collect nokia_xg-040g-md-ubi sysupgrade.itb
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          find bin/targets/airoha/an7581 -maxdepth 2 -type f \
+            \( -name "*nokia_xg-040g-md-ubi*sysupgrade.itb" -o -name "*nokia_xg-040g-md-ubi*.ubi" -o -name "*sha256*" -o -name "*.manifest" \) \
+            -exec cp -v {} artifacts/ \;
+
+          ls -lh artifacts/
+          test -f artifacts/ponwrt-airoha-an7581-nokia_xg-040g-md-ubi-squashfs-sysupgrade.itb || {
+            echo "Target .itb not found under bin/targets/airoha/an7581"
+            find bin/targets -maxdepth 4 -type f | sort
+            exit 1
+          }
+
+          (cd artifacts && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload ITB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-nokia-xg-040g-md-ubi-itb
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
