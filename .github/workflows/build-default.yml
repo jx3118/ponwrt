@@ -27,13 +27,28 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate Default Config
+      - name: Configure Target (airoha/an7581)
         run: |
+          set -euo pipefail
+          cat > .config <<'EOF'
+CONFIG_TARGET_airoha=y
+CONFIG_TARGET_airoha_an7581=y
+# CONFIG_TARGET_mediatek is not set
+EOF
           make defconfig
-          make -j$(nproc) target/linux/prepare V=s || true
-          for kdir in build_dir/target-*/linux-*/linux-*; do
+          grep -E "^CONFIG_TARGET_(airoha|airoha_an7581|mediatek)=" .config || true
+          grep -q "^CONFIG_TARGET_airoha_an7581=y" .config
+
+      - name: Prepare Target & Non-Interactive Kernel Config
+        run: |
+          set -euo pipefail
+          make -j$(nproc) target/linux/prepare V=s
+          find build_dir -maxdepth 4 -type d -name "linux-*" | sort
+          for kdir in build_dir/target-*/linux-airoha_an7581/linux-* build_dir/target-*/linux-*/linux-*; do
             if [ -d "$kdir" ] && [ -f "$kdir/.config" ]; then
-              yes "" | make -C "$kdir" olddefconfig || true
+              echo "Syncing kernel config in: $kdir"
+              yes "" | make -C "$kdir" ARCH=arm64 olddefconfig || true
+              break
             fi
           done
 
@@ -46,7 +61,7 @@ jobs:
           make -j$(nproc) 2>&1 | tee /tmp/build.log || {
             echo "=== Retry with -j1 V=s ==="
             make -j1 V=s 2>&1 | tee -a /tmp/build.log
-            tail -n 80 /tmp/build.log
+            tail -n 100 /tmp/build.log
             exit 2
           }
 
