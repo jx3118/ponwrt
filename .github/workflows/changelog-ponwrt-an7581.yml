@@ -8,23 +8,11 @@ on:
         required: true
         default: "pbs05/ponwrt"
       ref:
-        description: "目标分支/Tag/SHA"
+        description: "要查看的目标分支/Tag/SHA"
         required: true
         default: "main"
       prev_ref:
-        description: "上一版基线 Tag/SHA（可留空，自动取上一 Tag）"
-        required: false
-        default: ""
-      prev_manifest_url:
-        description: "上一份 build-manifest.json 直链（可选，留空则尝试从本仓库最新 Release 拉取）"
-        required: false
-        default: ""
-      prev_release_tag:
-        description: "备选：指定包含上一份 build-manifest.json 的 Release Tag（可选）"
-        required: false
-        default: ""
-      current_manifest_url:
-        description: "可选：本轮已构建的 build-manifest.json 直链（用于与上一份做双边对比）"
+        description: "你当前在用的旧 Tag/SHA（留空自动取上一个 Tag）"
         required: false
         default: ""
 
@@ -32,42 +20,27 @@ permissions:
   contents: read
 
 jobs:
-  inspect:
+  changelog:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout workflow repo
-        uses: actions/checkout@v4
-
-      - name: Fetch history and compare build-manifest.json
+      - name: Fetch upstream and generate readable changelog
         env:
           UPSTREAM_REPO: ${{ inputs.upstream_repo }}
           TARGET_REF: ${{ inputs.ref }}
           PREV_REF: ${{ inputs.prev_ref }}
-          PREV_MANIFEST_URL: ${{ inputs.prev_manifest_url }}
-          PREV_RELEASE_TAG: ${{ inputs.prev_release_tag }}
-          CURRENT_MANIFEST_URL: ${{ inputs.current_manifest_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          SRC_DIR="${{ runner.temp }}/ponwrt-log"
+          rm -rf "$SRC_DIR"
 
-          WORK_DIR="${{ runner.temp }}/changelog-work"
-          SRC_DIR="${WORK_DIR}/src"
-          OUT_DIR="${{ github.workspace }}/out"
-          rm -rf "$WORK_DIR"
-          mkdir -p "$SRC_DIR" "$OUT_DIR"
-
-          # 1. 拉取上游历史（仅提交历史与树，不拉大 blob）
-          AUTH_ARGS=()
-          if [ -n "$GH_TOKEN" ]; then
-            git -c http.extraHeader="Authorization: Bearer ${GH_TOKEN}" clone --filter=blob:none "https://github.com/${UPSTREAM_REPO}.git" "$SRC_DIR"
-          else
-            git clone --filter=blob:none "https://github.com/${UPSTREAM_REPO}.git" "$SRC_DIR"
-          fi
+          git clone --filter=blob:none "https://github.com/${UPSTREAM_REPO}.git" "$SRC_DIR"
           git -C "$SRC_DIR" fetch --all --tags --prune
           git -C "$SRC_DIR" checkout "$TARGET_REF"
 
           HEAD_SHA="$(git -C "$SRC_DIR" rev-parse --short HEAD)"
-          HEAD_FULL="$(git -C "$SRC_DIR" rev-parse HEAD)"
+          HEAD_DATE="$(git -C "$SRC_DIR" log -1 --format=%ci HEAD)"
+
+          # 自动推导对比基线
           BASE="$PREV_REF"
           if [ -z "$BASE" ]; then
             BASE="$(git -C "$SRC_DIR" describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
@@ -75,156 +48,64 @@ jobs:
 
           if [ -n "$BASE" ] && git -C "$SRC_DIR" rev-parse --verify "$BASE" >/dev/null 2>&1; then
             RANGE="${BASE}..HEAD"
-            FOCUS="$(git -C "$SRC_DIR" log --oneline --no-decorate -n 60 "$RANGE" -- target/linux/airoha package/ feeds/ 2>/dev/null || true)"
+            FOCUS_LOG="$(git -C "$SRC_DIR" log --oneline --no-decorate -n 60 "$RANGE" -- target/linux/airoha package/ feeds/ 2>/dev/null || true)"
+            ALL_LOG="$(git -C "$SRC_DIR" log --oneline --no-decorate -n 60 "$RANGE" 2>/dev/null || true)"
+            COUNT="$(git -C "$SRC_DIR" rev-list --count "$RANGE" 2>/dev/null || echo 0)"
           else
-            RANGE="HEAD~25..HEAD"
-            FOCUS="$(git -C "$SRC_DIR" log --oneline --no-decorate -n 25 -- target/linux/airoha package/ 2>/dev/null || true)"
-          fi
-          [ -z "$FOCUS" ] && FOCUS="_该区间内 target/linux/airoha、package、feeds 无提交_"
-
-          # 2. 获取上一份 build-manifest.json（URL -> 指定 Tag -> 本仓库最新 Release）
-          PREV_MANIFEST="${WORK_DIR}/prev-manifest.json"
-          PREV_SOURCE="none"
-          fetch_json() {
-            local url="$1"
-            local dst="$2"
-            if curl -fsSL --retry 2 "$url" -o "$dst" 2>/dev/null && python3 -m json.tool "$dst" >/dev/null 2>&1; then
-              return 0
-            fi
-            rm -f "$dst"
-            return 1
-          }
-
-          if [ -n "$PREV_MANIFEST_URL" ] && fetch_json "$PREV_MANIFEST_URL" "$PREV_MANIFEST"; then
-            PREV_SOURCE="url:${PREV_MANIFEST_URL}"
-          elif [ -n "$PREV_RELEASE_TAG" ] && fetch_json "https://github.com/${github.repository}/releases/download/${PREV_RELEASE_TAG}/build-manifest.json" "$PREV_MANIFEST"; then
-            PREV_SOURCE="release-tag:${PREV_RELEASE_TAG}"
-          elif [ -n "$GH_TOKEN" ]; then
-            LATEST_URL="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${github.repository}/releases/latest" 2>/dev/null | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-    for a in d.get("assets", []):
-        if a.get("name") == "build-manifest.json":
-            print(a.get("browser_download_url", ""))
-            break
-except Exception:
-    pass
-' || true)"
-            if [ -n "$LATEST_URL" ] && fetch_json "$LATEST_URL" "$PREV_MANIFEST"; then
-              PREV_SOURCE="latest-release:${LATEST_URL}"
-            fi
+            RANGE="最近 20 条提交"
+            FOCUS_LOG="$(git -C "$SRC_DIR" log --oneline --no-decorate -n 20 -- target/linux/airoha package/ feeds/ 2>/dev/null || true)"
+            ALL_LOG="$(git -C "$SRC_DIR" log --oneline --no-decorate -n 20 2>/dev/null || true)"
+            COUNT="20"
           fi
 
-          # 3. 可选获取本轮 manifest（若未提供则仅用 HEAD_FULL 构造待检快照）
-          CUR_MANIFEST="${WORK_DIR}/current-manifest.json"
-          if [ -n "$CURRENT_MANIFEST_URL" ] && fetch_json "$CURRENT_MANIFEST_URL" "$CUR_MANIFEST"; then
-            CUR_SOURCE="url:${CURRENT_MANIFEST_URL}"
-          else
-            cat > "$CUR_MANIFEST" <<EOF
-{
-  "head_sha": "${HEAD_FULL}",
-  "kernel_version": "(pending-build)",
-  "sha256": "(pending-build)",
-  "fip_sha256": "(pending-build)",
-  "profile": "nokia_xg-040g-md-ubi",
-  "variant": "clean-no-multicast"
-}
-EOF
-            CUR_SOURCE="head-only"
-          fi
+          [ -z "$FOCUS_LOG" ] && FOCUS_LOG="（无 target/linux/airoha、package、feeds 相关改动）"
 
-          # 4. 生成对比 Markdown 表格与告警
-          COMPARE_MD="${WORK_DIR}/compare.md"
-          python3 - "$PREV_MANIFEST" "$CUR_MANIFEST" "$PREV_SOURCE" "$CUR_SOURCE" "$HEAD_FULL" "$COMPARE_MD" <<'PY'
-import json, os, sys
-
-prev_path, cur_path, prev_src, cur_src, head_full, out_path = sys.argv[1:]
-cur = json.load(open(cur_path, encoding="utf-8"))
-
-if not os.path.exists(prev_path):
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(f"- 上一份 Manifest 状态: 未获取到（来源尝试: `{prev_src}`）\n")
-        f.write(f"- 当前 Head SHA: `{head_full}`\n")
-    sys.exit(0)
-
-prev = json.load(open(prev_path, encoding="utf-8"))
-fields = [
-    ("head_sha", "源码 Commit"),
-    ("kernel_version", "内核版本"),
-    ("sha256", "镜像 SHA256"),
-    ("fip_sha256", "同版 FIP SHA256"),
-    ("profile", "机型 Profile"),
-    ("variant", "构建变体"),
-]
-
-rows = []
-alerts = []
-for key, label in fields:
-    p_val = str(prev.get(key, "missing"))
-    c_val = str(cur.get(key, "missing"))
-    if key == "head_sha" and cur_src == "head-only":
-        c_val = head_full
-    changed = (p_val != c_val) and (not c_val.startswith("(pending-build)"))
-    status = "变更" if changed else ("待构建对比" if c_val.startswith("(pending-build)") else "一致")
-    p_short = p_val[:16] + "..." if len(p_val) > 19 else p_val
-    c_short = c_val[:16] + "..." if len(c_val) > 19 else c_val
-    rows.append(f"| {label} | `{p_short}` | `{c_short}` | {status} |")
-    if key == "fip_sha256" and changed:
-        alerts.append("同版 FIP 哈希发生变化：刷机前务必核对启动链与救砖包是否同步。")
-    if key == "kernel_version" and changed:
-        alerts.append(f"内核版本跨版（`{p_val}` -> `{c_val}`）：建议先在 `#3` 机验证后再上 `#1` 稳机。")
-
-lines = [
-    f"- 上一份来源: `{prev_src}`",
-    f"- 当前对比基准: `{cur_src}`",
-    "",
-    "| 项目 | 上一份 Manifest | 当前/目标 | 状态 |",
-    "| --- | --- | --- | --- |",
-    *rows,
-]
-if alerts:
-    lines.append("")
-    for a in alerts:
-        lines.append(f"> **核对提醒：** {a}")
-
-with open(out_path, "w", encoding="utf-8") as f:
-    f.write("\n".join(lines) + "\n")
-PY
-
-          # 5. 落盘 CHANGELOG.md 并写入 Summary
-          cat > "$OUT_DIR/CHANGELOG.md" <<EOF
-# PonWrt 源码巡检与 Manifest 对比
-
-- **上游仓库 / Ref**: \`${UPSTREAM_REPO}\` @ \`${TARGET_REF}\` (\`${HEAD_SHA}\`)
-- **提交区间**: \`${RANGE}\`
-
-## 内核与哈希对比
-$(cat "$COMPARE_MD")
-
-## 重点路径提交（airoha / package / feeds）
-\`\`\`text
-${FOCUS}
-\`\`\`
-EOF
-
+          # 直接输出到 GitHub Actions Summary（点开就能看）
           {
-            echo "## Changelog PonWrt AN7581（\`${HEAD_SHA}\`）"
-            echo "- 区间: \`${RANGE}\`"
+            echo "## PonWrt 更新日志（\`${HEAD_SHA}\`）"
             echo ""
-            cat "$COMPARE_MD"
+            echo "| 项目 | 内容 |"
+            echo "| --- | --- |"
+            echo "| 上游仓库 | \`${UPSTREAM_REPO}\` |"
+            echo "| 对比区间 | \`${RANGE}\` |"
+            echo "| 提交数量 | ${COUNT} |"
+            echo "| 最新提交时间 | \`${HEAD_DATE}\` |"
             echo ""
-            echo "<details><summary>重点路径提交（点击展开）</summary>"
+            echo "### 1. 重点改动（airoha 驱动 / 软件包 / feeds）"
+            echo '```text'
+            echo "${FOCUS_LOG}"
+            echo '```'
+            echo ""
+            echo "<details><summary>2. 全部提交摘要（点击展开）</summary>"
             echo ""
             echo '```text'
-            echo "${FOCUS}"
+            echo "${ALL_LOG}"
             echo '```'
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload changelog artifact
+          # 同时保存一份 CHANGELOG.md 方便下载留档
+          mkdir -p out
+          {
+            echo "# PonWrt 更新日志（${HEAD_SHA}）"
+            echo ""
+            echo "- 仓库: ${UPSTREAM_REPO}"
+            echo "- 区间: ${RANGE}"
+            echo "- 最新时间: ${HEAD_DATE}"
+            echo ""
+            echo "## 重点改动"
+            echo '```text'
+            echo "${FOCUS_LOG}"
+            echo '```'
+            echo ""
+            echo "## 全部提交"
+            echo '```text'
+            echo "${ALL_LOG}"
+            echo '```'
+          } > out/CHANGELOG.md
+
+      - name: Upload CHANGELOG.md
         uses: actions/upload-artifact@v4
         with:
           name: ponwrt-changelog-${{ github.run_number }}
           path: out/CHANGELOG.md
-          if-no-files-found: error
