@@ -8,11 +8,11 @@ on:
         required: true
         default: "pbs05/ponwrt"
       ref:
-        description: "要查看的目标分支/Tag/SHA"
+        description: "目标分支/Tag/SHA"
         required: true
         default: "main"
       prev_ref:
-        description: "你当前在用的旧 Tag/SHA（留空自动取上一个 Tag）"
+        description: "上一版基线 Tag/SHA（可留空）"
         required: false
         default: ""
 
@@ -23,7 +23,7 @@ jobs:
   changelog:
     runs-on: ubuntu-latest
     steps:
-      - name: Fetch upstream and generate readable changelog
+      - name: Fetch upstream and write changelog summary
         env:
           UPSTREAM_REPO: ${{ inputs.upstream_repo }}
           TARGET_REF: ${{ inputs.ref }}
@@ -40,7 +40,6 @@ jobs:
           HEAD_SHA="$(git -C "$SRC_DIR" rev-parse --short HEAD)"
           HEAD_DATE="$(git -C "$SRC_DIR" log -1 --format=%ci HEAD)"
 
-          # 自动推导对比基线
           BASE="$PREV_REF"
           if [ -z "$BASE" ]; then
             BASE="$(git -C "$SRC_DIR" describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
@@ -52,7 +51,7 @@ jobs:
             ALL_LOG="$(git -C "$SRC_DIR" log --oneline --no-decorate -n 60 "$RANGE" 2>/dev/null || true)"
             COUNT="$(git -C "$SRC_DIR" rev-list --count "$RANGE" 2>/dev/null || echo 0)"
           else
-            RANGE="最近 20 条提交"
+            RANGE="HEAD~20..HEAD"
             FOCUS_LOG="$(git -C "$SRC_DIR" log --oneline --no-decorate -n 20 -- target/linux/airoha package/ feeds/ 2>/dev/null || true)"
             ALL_LOG="$(git -C "$SRC_DIR" log --oneline --no-decorate -n 20 2>/dev/null || true)"
             COUNT="20"
@@ -60,52 +59,25 @@ jobs:
 
           [ -z "$FOCUS_LOG" ] && FOCUS_LOG="（无 target/linux/airoha、package、feeds 相关改动）"
 
-          # 直接输出到 GitHub Actions Summary（点开就能看）
           {
-            echo "## PonWrt 更新日志（\`${HEAD_SHA}\`）"
+            echo "## PonWrt 更新日志（${HEAD_SHA}）"
             echo ""
             echo "| 项目 | 内容 |"
             echo "| --- | --- |"
-            echo "| 上游仓库 | \`${UPSTREAM_REPO}\` |"
-            echo "| 对比区间 | \`${RANGE}\` |"
+            echo "| 上游仓库 | ${UPSTREAM_REPO} |"
+            echo "| 对比区间 | ${RANGE} |"
             echo "| 提交数量 | ${COUNT} |"
-            echo "| 最新提交时间 | \`${HEAD_DATE}\` |"
+            echo "| 最新时间 | ${HEAD_DATE} |"
             echo ""
-            echo "### 1. 重点改动（airoha 驱动 / 软件包 / feeds）"
+            echo "### 重点改动（airoha / package / feeds）"
             echo '```text'
             echo "${FOCUS_LOG}"
             echo '```'
             echo ""
-            echo "<details><summary>2. 全部提交摘要（点击展开）</summary>"
+            echo "<details><summary>全部提交摘要</summary>"
             echo ""
             echo '```text'
             echo "${ALL_LOG}"
             echo '```'
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
-
-          # 同时保存一份 CHANGELOG.md 方便下载留档
-          mkdir -p out
-          {
-            echo "# PonWrt 更新日志（${HEAD_SHA}）"
-            echo ""
-            echo "- 仓库: ${UPSTREAM_REPO}"
-            echo "- 区间: ${RANGE}"
-            echo "- 最新时间: ${HEAD_DATE}"
-            echo ""
-            echo "## 重点改动"
-            echo '```text'
-            echo "${FOCUS_LOG}"
-            echo '```'
-            echo ""
-            echo "## 全部提交"
-            echo '```text'
-            echo "${ALL_LOG}"
-            echo '```'
-          } > out/CHANGELOG.md
-
-      - name: Upload CHANGELOG.md
-        uses: actions/upload-artifact@v4
-        with:
-          name: ponwrt-changelog-${{ github.run_number }}
-          path: out/CHANGELOG.md
