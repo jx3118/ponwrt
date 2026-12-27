@@ -8,9 +8,9 @@ on:
         required: true
         default: "pbs05/ponwrt"
       ref:
-        description: "目标分支/Tag/SHA"
-        required: true
-        default: "main"
+        description: "目标分支/Tag/SHA（留空自动探测默认分支）"
+        required: false
+        default: ""
       prev_ref:
         description: "上一版基线 Tag/SHA（可留空）"
         required: false
@@ -35,7 +35,30 @@ jobs:
 
           git clone --filter=blob:none "https://github.com/${UPSTREAM_REPO}.git" "$SRC_DIR"
           git -C "$SRC_DIR" fetch --all --tags --prune
-          git -C "$SRC_DIR" checkout "$TARGET_REF"
+
+          RESOLVED_REF="${TARGET_REF}"
+          if [ -z "$RESOLVED_REF" ]; then
+            RESOLVED_REF="$(git -C "$SRC_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's@^origin/@@' || true)"
+          fi
+          if [ -z "$RESOLVED_REF" ]; then
+            for cand in main master; do
+              if git -C "$SRC_DIR" show-ref --verify --quiet "refs/remotes/origin/${cand}"; then
+                RESOLVED_REF="$cand"
+                break
+              fi
+            done
+          fi
+
+          if [ -n "$RESOLVED_REF" ] && git -C "$SRC_DIR" show-ref --verify --quiet "refs/remotes/origin/${RESOLVED_REF}"; then
+            git -C "$SRC_DIR" checkout -B "$RESOLVED_REF" "origin/${RESOLVED_REF}"
+          elif [ -n "$RESOLVED_REF" ] && git -C "$SRC_DIR" rev-parse --verify --quiet "${RESOLVED_REF}^{commit}" >/dev/null; then
+            git -C "$SRC_DIR" checkout "$RESOLVED_REF"
+          else
+            echo "ERROR: 无法检出 ref='${TARGET_REF}'（探测结果='${RESOLVED_REF}'），可用分支与 Tag 如下：" >&2
+            git -C "$SRC_DIR" branch -r >&2 || true
+            git -C "$SRC_DIR" tag | tail -n 20 >&2 || true
+            exit 1
+          fi
 
           HEAD_SHA="$(git -C "$SRC_DIR" rev-parse --short HEAD)"
           HEAD_DATE="$(git -C "$SRC_DIR" log -1 --format=%ci HEAD)"
@@ -65,6 +88,7 @@ jobs:
             echo "| 项目 | 内容 |"
             echo "| --- | --- |"
             echo "| 上游仓库 | ${UPSTREAM_REPO} |"
+            echo "| 检出分支/Ref | ${RESOLVED_REF} |"
             echo "| 对比区间 | ${RANGE} |"
             echo "| 提交数量 | ${COUNT} |"
             echo "| 最新时间 | ${HEAD_DATE} |"
