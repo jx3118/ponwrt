@@ -57,10 +57,10 @@ jobs:
             COUNT="20"
           fi
 
-          [ -z "$FOCUS_LOG" ] && FOCUS_LOG="（无 target/linux/airoha、package、feeds 相关改动）"
+          [ -z "$FOCUS_LOG" ] && FOCUS_LOG="无 airoha/package/feeds 相关改动"
 
           {
-            echo "## PonWrt 更新日志（${HEAD_SHA}）"
+            echo "## PonWrt 更新日志 (${HEAD_SHA})"
             echo ""
             echo "| 项目 | 内容 |"
             echo "| --- | --- |"
@@ -69,7 +69,7 @@ jobs:
             echo "| 提交数量 | ${COUNT} |"
             echo "| 最新时间 | ${HEAD_DATE} |"
             echo ""
-            echo "### 重点改动（airoha / package / feeds）"
+            echo "### 重点改动 (airoha / package / feeds)"
             echo '```text'
             echo "${FOCUS_LOG}"
             echo '```'
